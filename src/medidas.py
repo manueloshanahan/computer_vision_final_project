@@ -8,20 +8,24 @@ Medidas de postura y distancia.
   ordenador. Se calcula una vez al seleccionar, porque el portátil no se mueve.
 - Escala: pegatina de color de tamaño conocido en el portátil. Su ancho en píxeles se
   mide con una umbralización de la saturación + componentes conexas.
-      s = W_ref / w_ref,   d = s * d_px,   d_px = |x_E - x_pantalla|
+      s = W_ref / w_ref,   d = s * d_px - offset,   d_px = ||E - Q|| (Q = punto de la pantalla más cercano a E)
+  (offset = separación oreja-ojo, para que d sea la distancia ojo-pantalla)
 """
 
 import math
 import cv2
 import numpy as np
 
-W_REF_CM = 5.9            # ancho real de la pegatina de escala (MEDIDLO con regla)
+W_REF_CM = 4.0            # ancho real de la pegatina de escala (MEDIDLO con regla)
+EYE_OFFSET_CM = 8.0       # distancia horizontal aproximada entre la oreja (E) y el ojo; se resta para
+                          # obtener la distancia ojo-pantalla, que es la que dan las recomendaciones
 S_MIN = 60                # saturación mínima para considerar que un píxel es de la pegatina
 CANNY_LOW, CANNY_HIGH = 50, 150
 HOUGH_THRESHOLD = 40      # votos mínimos en el acumulador
 MIN_LINE_FRAC = 0.4       # longitud mínima del segmento, como fracción de la altura del ROI
 MAX_GAP = 10
-MAX_TILT_DEG = 35         # la pantalla se busca entre las líneas casi verticales (+-35 grados)
+MAX_TILT_DEG = 60         # la tapa puede estar muy inclinada: se admiten líneas hasta 60 grados de la vertical
+LONG_FRAC = 0.7           # candidatas: líneas de al menos el 70 % de la más larga (los bordes de la tapa)
 
 
 # ---------------------------------------------------------------- ángulos
@@ -53,15 +57,21 @@ def detect_screen_edge(frame_bgr, pc_roi, person_x):
     if lines is None:
         return None, edges
 
-    best, best_dist = None, None
+    # Candidatas: líneas poco inclinadas. De ellas se quedan las LARGAS (los bordes de la tapa son
+    # los segmentos más largos del recuadro; los bordes del fondo suelen ser cortos) y, entre esas,
+    # la más cercana a la persona.
+    cands = []
     for x1, y1, x2, y2 in lines.reshape(-1, 4):
         tilt = math.degrees(math.atan2(abs(x2 - x1), abs(y2 - y1)))   # 0 = vertical
         if tilt > MAX_TILT_DEG:
             continue
-        seg = (x1 + x, y1 + y, x2 + x, y2 + y)                          # a coordenadas de imagen
-        dist = abs((seg[0] + seg[2]) / 2 - person_x)
-        if best is None or dist < best_dist:
-            best, best_dist = seg, dist
+        length = math.hypot(x2 - x1, y2 - y1)
+        cands.append((length, (x1 + x, y1 + y, x2 + x, y2 + y)))       # a coordenadas de imagen
+    if not cands:
+        return None, edges
+    max_len = max(c[0] for c in cands)
+    long_ones = [seg for length, seg in cands if length >= LONG_FRAC * max_len]
+    best = min(long_ones, key=lambda seg: abs((seg[0] + seg[2]) / 2 - person_x))
     return best, edges
 
 
@@ -77,7 +87,7 @@ def screen_x_at(segment, y_query):
 def measure_scale(frame_bgr, ref_roi, w_ref_cm=W_REF_CM):
     """
     Mide el ancho en píxeles de la pegatina de escala dentro de ref_roi y devuelve
-    s = W_ref / w_ref (cm por píxel), o None si no se encuentra.
+    (s, máscara, rectángulo medido), con s = W_ref / w_ref (cm por píxel) o None si no se encuentra.
     """
     x, y, w, h = ref_roi
     hsv = cv2.cvtColor(frame_bgr[y:y + h, x:x + w], cv2.COLOR_BGR2HSV)
@@ -85,17 +95,33 @@ def measure_scale(frame_bgr, ref_roi, w_ref_cm=W_REF_CM):
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     if n <= 1:
-        return None, mask
+        return None, mask, None
     i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))                  # la componente más grande
-    w_ref_px = stats[i, cv2.CC_STAT_WIDTH]
+    bx, by, w_ref_px, h_ref_px = (int(v) for v in stats[i, :4])
     if w_ref_px < 5:
-        return None, mask
-    return w_ref_cm / w_ref_px, mask
+        return None, mask, None
+    box = (x + bx, y + by, w_ref_px, h_ref_px)                           # en coordenadas de la imagen
+    return w_ref_cm / w_ref_px, mask, box
 
 
-def distance_cm(E, screen_segment, scale):
-    """d = s * |x_E - x_pantalla|, con x_pantalla a la altura de E."""
+def closest_point(segment, P):
+    """Punto del segmento del borde de la pantalla más cercano a P (proyección acotada al segmento)."""
+    x1, y1, x2, y2 = (float(v) for v in segment)
+    vx, vy = x2 - x1, y2 - y1
+    L2 = vx * vx + vy * vy
+    t = 0.0 if L2 == 0 else ((P[0] - x1) * vx + (P[1] - y1) * vy) / L2
+    t = min(max(t, 0.0), 1.0)
+    return x1 + t * vx, y1 + t * vy
+
+
+def pixel_distance(E, segment):
+    """d_px = || E - Q ||, con Q el punto de la pantalla más cercano a E."""
+    qx, qy = closest_point(segment, E)
+    return math.hypot(E[0] - qx, E[1] - qy)
+
+
+def distance_cm(E, screen_segment, scale, eye_offset=EYE_OFFSET_CM):
+    """Distancia ojo-pantalla: d = s * ||E - Q|| - offset_oreja_ojo."""
     if screen_segment is None or scale is None:
         return None
-    x_screen = screen_x_at(screen_segment, E[1])
-    return scale * abs(E[0] - x_screen)
+    return max(scale * pixel_distance(E, screen_segment) - eye_offset, 0.0)

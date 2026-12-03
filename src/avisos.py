@@ -13,6 +13,7 @@ cruzar otro un poco más exigente, para que no parpadee cuando el valor está en
 La voz (pyttsx3) va en un hilo aparte para que el vídeo no se congele mientras habla.
 """
 
+import os
 import queue
 import threading
 import time
@@ -23,35 +24,79 @@ T_COOLDOWN = 15.0    # s mínimos entre dos avisos de la misma regla
 
 # ---------------------------------------------------------------- voz en un hilo aparte
 class Voice:
+    """
+    Habla en un hilo aparte. En Windows usa directamente la voz del sistema (SAPI): primero
+    con win32com y, si no está, con PowerShell (System.Speech), que no necesita instalar nada.
+    pyttsx3 se deja como última opción porque en Windows suele quedarse mudo dentro de un hilo.
+    """
+
     def __init__(self):
         self.q = queue.Queue()
         self.busy = False
         threading.Thread(target=self._worker, daemon=True).start()
 
+    # --- motores posibles -------------------------------------------------------------
+    def _make_sapi(self):
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()                       # obligatorio al usar COM en un hilo
+        voice = win32com.client.Dispatch("SAPI.SpVoice")
+        for v in voice.GetVoices():                    # voz en español si la hay
+            if "spanish" in v.GetDescription().lower() or "espa" in v.GetDescription().lower():
+                voice.Voice = v
+                break
+        return lambda text: voice.Speak(text)
+
+    def _make_powershell(self):
+        import subprocess
+        if os.name != "nt":
+            raise RuntimeError("solo Windows")
+
+        def speak(text):
+            text = text.replace("'", "")
+            cmd = ("Add-Type -AssemblyName System.Speech; "
+                   "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                   f"$s.Speak('{text}')")
+            subprocess.run(["powershell", "-NoProfile", "-Command", cmd],
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return speak
+
+    def _make_pyttsx3(self):
+        import pyttsx3
+
+        def speak(text):
+            engine = pyttsx3.init()                    # motor nuevo cada vez: evita que se quede mudo
+            engine.say(text)
+            engine.runAndWait()
+            engine.stop()
+        return speak
+
     def _worker(self):
-        try:
-            import pyttsx3
-            engine = pyttsx3.init()          # el motor se crea en el mismo hilo que lo usa
-            for v in engine.getProperty("voices"):   # voz en español si la hay
-                if "spanish" in v.name.lower() or "es" in str(v.languages).lower() or "es-" in v.id.lower():
-                    engine.setProperty("voice", v.id)
-                    break
-            engine.setProperty("rate", 170)
-        except Exception as e:                # sin pyttsx3: los avisos solo se imprimen
-            print("Aviso: voz no disponible (", e, ")")
-            engine = None
+        speak = None
+        for name, make in (("SAPI (win32com)", self._make_sapi),
+                           ("PowerShell", self._make_powershell),
+                           ("pyttsx3", self._make_pyttsx3)):
+            try:
+                speak = make()
+                print("Voz:", name)
+                break
+            except Exception as e:
+                print(f"Voz: {name} no disponible ({e})")
         while True:
             text = self.q.get()
             self.busy = True
-            if engine is not None:
-                engine.say(text)
-                engine.runAndWait()
-            else:
-                print("[VOZ]", text)
+            try:
+                if speak is not None:
+                    speak(text)
+                else:
+                    print("[VOZ]", text)
+            except Exception as e:
+                print("[VOZ] error:", e, "->", text)
             self.busy = False
 
     def say(self, text):
-        if not self.busy and self.q.empty():  # no se acumulan avisos mientras habla
+        print("[AVISO]", text)                         # siempre queda también en la terminal
+        if not self.busy and self.q.empty():           # no se acumulan avisos mientras habla
             self.q.put(text)
 
 
@@ -86,7 +131,7 @@ class Rule:
         return None
 
 
-def default_rules(cv_min=50.0, t_max=20.0, d_min=50.0, d_max=70.0, margin=3.0):
+def default_rules(cv_min=60.0, t_max=8.0, d_min=50.0, d_max=70.0, margin=3.0):
     """Umbrales iniciales; se ajustan probando posturas buenas y malas."""
     return {
         "cuello": Rule("cuello", "Posiciona tu cuello recto",
