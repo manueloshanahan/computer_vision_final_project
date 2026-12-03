@@ -25,7 +25,7 @@ import numpy as np
 from tracker import (load_undistort_maps, create_trackers, select_regions, draw_pc_roi,
                      CAMERA_INDEX, WIDTH, HEIGHT)
 from seguridad import run_security
-from medidas import (posture_angles, detect_screen_edge, closest_point, pixel_distance, measure_scale, distance_cm,
+from medidas import (posture_angles, detect_screen_edge, screen_edge_candidates, closest_point, pixel_distance, measure_scale, distance_cm,
                      W_REF_CM, EYE_OFFSET_CM)
 from avisos import Voice, AlertManager, default_rules
 
@@ -70,6 +70,33 @@ def capture_photo(cap, map1, map2):
             return None
 
 
+def choose_screen_edge(frame, pc_roi, candidates):
+    """
+    Muestra la línea de Hough elegida como borde de la pantalla. Si no es la buena, n pasa a la
+    siguiente candidata; ENTER (o ESPACIO) la acepta.
+    """
+    if not candidates:
+        return None
+    i = 0
+    while True:
+        view = frame.copy()
+        x, y, w, h = pc_roi
+        cv2.rectangle(view, (x, y), (x + w, y + h), (255, 0, 255), 2)
+        for j, (x1, y1, x2, y2) in enumerate(candidates):
+            color, thick = ((0, 255, 255), 4) if j == i else ((120, 120, 120), 1)
+            cv2.line(view, (int(x1), int(y1)), (int(x2), int(y2)), color, thick)
+        cv2.rectangle(view, (10, 10), (1100, 60), (0, 0, 0), -1)
+        cv2.putText(view, f"Borde de la pantalla {i + 1}/{len(candidates)}: n = siguiente, ENTER = aceptar",
+                    (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.9, YELLOW, 2)
+        cv2.imshow("Borde de la pantalla", view)
+        key = cv2.waitKey(0) & 0xFF
+        if key == ord('n'):
+            i = (i + 1) % len(candidates)
+        elif key in (13, 10, ord(' ')):
+            cv2.destroyWindow("Borde de la pantalla")
+            return candidates[i]
+
+
 def setup(cap, map1, map2):
     """Fase de selección. Devuelve trackers, ROI del ordenador, borde de pantalla y escala."""
     frame = capture_photo(cap, map1, map2)
@@ -84,7 +111,8 @@ def setup(cap, map1, map2):
         print(f"Escala: la pegatina mide {ref_box[2]} px de ancho y {W_REF_CM} cm -> "
               f"s = {scale:.4f} cm/px. Comprobad que el rectangulo cian rodea SOLO la pegatina.")
     person_x = trackers[0].center[0]                      # posición de E
-    screen, edges = detect_screen_edge(frame, pc_roi, person_x)
+    candidates, edges = screen_edge_candidates(frame, pc_roi, person_x)
+    screen = choose_screen_edge(frame, pc_roi, candidates)
     if scale is None:
         print("Aviso: no se encuentra la pegatina de escala; no se medirá la distancia.")
     if screen is None:

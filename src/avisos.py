@@ -33,6 +33,8 @@ class Voice:
     def __init__(self):
         self.q = queue.Queue()
         self.busy = False
+        self.pending = set()                           # avisos en cola o sonando
+        self.lock = threading.Lock()
         threading.Thread(target=self._worker, daemon=True).start()
 
     # --- motores posibles -------------------------------------------------------------
@@ -92,12 +94,21 @@ class Voice:
                     print("[VOZ]", text)
             except Exception as e:
                 print("[VOZ] error:", e, "->", text)
+            with self.lock:
+                self.pending.discard(text)
             self.busy = False
 
     def say(self, text):
+        """
+        Pone el aviso en cola: si ya está hablando, lo dirá justo después (no se pierde).
+        Solo se descarta si ese mismo aviso ya está pendiente o sonando, para no repetirlo.
+        """
         print("[AVISO]", text)                         # siempre queda también en la terminal
-        if not self.busy and self.q.empty():           # no se acumulan avisos mientras habla
-            self.q.put(text)
+        with self.lock:
+            if text in self.pending:
+                return
+            self.pending.add(text)
+        self.q.put(text)
 
 
 # ---------------------------------------------------------------- reglas con histéresis
@@ -117,7 +128,9 @@ class Rule:
     def update(self, value, now):
         """Devuelve el mensaje si toca avisar, si no None. value=None -> sin medida."""
         if value is None:
-            self.bad_since = None if not self.bad else self.bad_since
+            # Sin medida (pegatina perdida): la regla no se puede evaluar, así que no se queda
+            # "en mal" con un valor antiguo (eso dejaba el panel en rojo y falseaba el porcentaje)
+            self.bad, self.bad_since = False, None
             return None
         if not self.bad and self.is_bad(value):
             self.bad, self.bad_since = True, now
@@ -131,7 +144,7 @@ class Rule:
         return None
 
 
-def default_rules(cv_min=60.0, t_max=8.0, d_min=50.0, d_max=70.0, margin=3.0):
+def default_rules(cv_min=60.0, t_max=8.0, d_min=40.0, d_max=70.0, margin=3.0):
     """Umbrales iniciales; se ajustan probando posturas buenas y malas."""
     return {
         "cuello": Rule("cuello", "Posiciona tu cuello recto",
@@ -166,7 +179,9 @@ class AlertManager:
                 if self.voice:
                     self.voice.say(msg)
         # tiempo con buena postura (solo cuando hay medidas)
-        if self._t_prev is not None and theta_cv is not None and theta_t is not None:
+        # Se cuenta el tiempo en el que se puede medir al menos un ángulo; es buena postura si
+        # ninguno de los ángulos medidos está fuera de su umbral
+        if self._t_prev is not None and (theta_cv is not None or theta_t is not None):
             dt = now - self._t_prev
             self.t_total += dt
             if not self.bad_posture():

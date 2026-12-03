@@ -16,7 +16,7 @@ import math
 import cv2
 import numpy as np
 
-W_REF_CM = 4.0            # ancho real de la pegatina de escala (MEDIDLO con regla)
+W_REF_CM =7.5            # ancho real de la pegatina de escala (MEDIDLO con regla)
 EYE_OFFSET_CM = 8.0       # distancia horizontal aproximada entre la oreja (E) y el ojo; se resta para
                           # obtener la distancia ojo-pantalla, que es la que dan las recomendaciones
 S_MIN = 60                # saturación mínima para considerar que un píxel es de la pegatina
@@ -73,6 +73,29 @@ def detect_screen_edge(frame_bgr, pc_roi, person_x):
     long_ones = [seg for length, seg in cands if length >= LONG_FRAC * max_len]
     best = min(long_ones, key=lambda seg: abs((seg[0] + seg[2]) / 2 - person_x))
     return best, edges
+
+
+def screen_edge_candidates(frame_bgr, pc_roi, person_x, max_n=8):
+    """
+    Todas las líneas de Hough del recuadro del ordenador que pueden ser el borde de la pantalla,
+    ordenadas: primero la que elegiría detect_screen_edge, después las demás de más larga a más corta.
+    """
+    best, edges = detect_screen_edge(frame_bgr, pc_roi, person_x)
+    if best is None:
+        return [], edges
+    x, y, w, h = pc_roi
+    gray = cv2.GaussianBlur(cv2.cvtColor(frame_bgr[y:y + h, x:x + w], cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    lines = cv2.HoughLinesP(cv2.Canny(gray, CANNY_LOW, CANNY_HIGH), 1, np.pi / 180, HOUGH_THRESHOLD,
+                            minLineLength=int(MIN_LINE_FRAC * h), maxLineGap=MAX_GAP)
+    others = []
+    for x1, y1, x2, y2 in lines.reshape(-1, 4):
+        if math.degrees(math.atan2(abs(x2 - x1), abs(y2 - y1))) > MAX_TILT_DEG:
+            continue
+        seg = (x1 + x, y1 + y, x2 + x, y2 + y)
+        if tuple(int(v) for v in seg) != tuple(int(v) for v in best):
+            others.append((math.hypot(x2 - x1, y2 - y1), seg))
+    others.sort(key=lambda c: -c[0])
+    return [best] + [seg for _, seg in others[:max_n - 1]], edges
 
 
 def screen_x_at(segment, y_query):
