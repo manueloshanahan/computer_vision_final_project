@@ -1,0 +1,7 @@
+# Imágenes que genera el programa en cada ejecución
+src/pasos_medidas/
+src/pasos_seguridad/
+src/informe_sesion.png
+
+# Caché de Python
+__pycache__/
