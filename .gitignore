@@ -5,3 +5,4 @@ informe_sesion.png
 
 # Caché de Python
 __pycache__/
+.DS_Store
