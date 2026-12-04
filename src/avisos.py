@@ -1,92 +1,60 @@
 """
-Avisos por voz y lógica de cuándo avisar.
+avisos.py - cuándo avisar y la voz.
 
-Se avisa de una regla solo si:
-  - la condición mala se mantiene durante t > T_PERSIST segundos, y
-  - han pasado al menos T_COOLDOWN segundos desde el último aviso de esa regla.
-Cada regla tiene histéresis: entra en "mal" al cruzar un umbral y solo vuelve a "bien" al
-cruzar otro un poco más exigente, para que no parpadee cuando el valor está en el límite.
+Para no estar avisando todo el rato: solo se avisa si la mala postura (o la mala
+distancia) dura más de 5 segundos, y luego se espera 15 s antes de repetir el mismo
+aviso. Además para volver a "bien" hay que mejorar un poco más que el umbral
+(histéresis), si no estaría cambiando de bien a mal todo el rato en el límite.
 
-    aviso <=> (theta_CV < theta_CV_min  o  theta_T > theta_T_max  o  d fuera de [d_min, d_max])
-              durante t > T_PERSIST
+La voz es la de Windows (SAPI, hace falta pywin32) y va en otro hilo para que el
+vídeo no se quede congelado mientras habla. También guarda los datos de la sesión
+para el informe que sale al terminar.
 
-La voz (pyttsx3) va en un hilo aparte para que el vídeo no se congele mientras habla.
+No se ejecuta solo, lo usa main.py.
 """
 
-import os
 import queue
 import threading
 import time
 
-T_PERSIST = 5.0      # s que tiene que durar la mala postura antes de avisar
-T_COOLDOWN = 15.0    # s mínimos entre dos avisos de la misma regla
+T_PERSIST = 5.0 # s que tiene que durar la mala postura antes de avisar
+T_COOLDOWN = 15.0 # s mínimos entre dos avisos de la misma regla
 
 
-# ---------------------------------------------------------------- voz en un hilo aparte
+# --- voz en un hilo aparte ---
 class Voice:
     """
-    Habla en un hilo aparte. En Windows usa directamente la voz del sistema (SAPI): primero
-    con win32com y, si no está, con PowerShell (System.Speech), que no necesita instalar nada.
-    pyttsx3 se deja como última opción porque en Windows suele quedarse mudo dentro de un hilo.
+    Dice los avisos con la voz de Windows (SAPI) en otro hilo. Si no funciona, los
+    avisos solo salen escritos en la terminal.
     """
 
     def __init__(self):
         self.q = queue.Queue()
-        self.busy = False
-        self.pending = set()                           # avisos en cola o sonando
+        self.pending = set() # avisos en cola o sonando
         self.lock = threading.Lock()
         threading.Thread(target=self._worker, daemon=True).start()
 
-    # --- motores posibles -------------------------------------------------------------
+    # --- motor de voz ---
     def _make_sapi(self):
         import pythoncom
         import win32com.client
-        pythoncom.CoInitialize()                       # obligatorio al usar COM en un hilo
+        pythoncom.CoInitialize()
         voice = win32com.client.Dispatch("SAPI.SpVoice")
-        for v in voice.GetVoices():                    # voz en español si la hay
+        for v in voice.GetVoices(): # voz en español si la hay
             if "spanish" in v.GetDescription().lower() or "espa" in v.GetDescription().lower():
                 voice.Voice = v
                 break
         return lambda text: voice.Speak(text)
 
-    def _make_powershell(self):
-        import subprocess
-        if os.name != "nt":
-            raise RuntimeError("solo Windows")
-
-        def speak(text):
-            text = text.replace("'", "")
-            cmd = ("Add-Type -AssemblyName System.Speech; "
-                   "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                   f"$s.Speak('{text}')")
-            subprocess.run(["powershell", "-NoProfile", "-Command", cmd],
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return speak
-
-    def _make_pyttsx3(self):
-        import pyttsx3
-
-        def speak(text):
-            engine = pyttsx3.init()                    # motor nuevo cada vez: evita que se quede mudo
-            engine.say(text)
-            engine.runAndWait()
-            engine.stop()
-        return speak
-
     def _worker(self):
-        speak = None
-        for name, make in (("SAPI (win32com)", self._make_sapi),
-                           ("PowerShell", self._make_powershell),
-                           ("pyttsx3", self._make_pyttsx3)):
-            try:
-                speak = make()
-                print("Voz:", name)
-                break
-            except Exception as e:
-                print(f"Voz: {name} no disponible ({e})")
+        try:
+            speak = self._make_sapi()
+            print("Voz: SAPI (win32com)")
+        except Exception as e:
+            speak = None
+            print(f"Voz: SAPI no disponible ({e}); los avisos solo se escriben en la terminal")
         while True:
             text = self.q.get()
-            self.busy = True
             try:
                 if speak is not None:
                     speak(text)
@@ -96,14 +64,16 @@ class Voice:
                 print("[VOZ] error:", e, "->", text)
             with self.lock:
                 self.pending.discard(text)
-            self.busy = False
 
     def say(self, text):
         """
-        Pone el aviso en cola: si ya está hablando, lo dirá justo después (no se pierde).
-        Solo se descarta si ese mismo aviso ya está pendiente o sonando, para no repetirlo.
+        Mete el aviso en la cola. Si ya está hablando lo dice después, y si ese mismo
+        aviso ya está esperando no lo repite.
+
+        Entrada: text (mensaje a decir)
+        Salida: nada
         """
-        print("[AVISO]", text)                         # siempre queda también en la terminal
+        print("[AVISO]", text) # siempre queda también en la terminal
         with self.lock:
             if text in self.pending:
                 return
@@ -111,11 +81,11 @@ class Voice:
         self.q.put(text)
 
 
-# ---------------------------------------------------------------- reglas con histéresis
+# --- reglas con histéresis ---
 class Rule:
     """
-    is_bad(v) y is_good(v) definen la histéresis: la regla pasa a "mal" cuando is_bad(v)
-    y solo vuelve a "bien" cuando is_good(v).
+    Una regla de aviso (cuello, espalda, cerca o lejos). is_bad e is_good hacen la
+    histéresis: pasa a mal con is_bad y solo vuelve a bien con is_good.
     """
 
     def __init__(self, name, message, is_bad, is_good):
@@ -126,10 +96,15 @@ class Rule:
         self.last_alert = -1e9
 
     def update(self, value, now):
-        """Devuelve el mensaje si toca avisar, si no None. value=None -> sin medida."""
+        """
+        Actualiza la regla con el valor nuevo. Devuelve el mensaje si toca avisar y si
+        no None (value=None quiere decir que no hay medida).
+
+        Entrada: value (ángulo o distancia, o None), now (instante actual en s)
+        Salida: el mensaje si toca avisar, si no None
+        """
         if value is None:
-            # Sin medida (pegatina perdida): la regla no se puede evaluar, así que no se queda
-            # "en mal" con un valor antiguo (eso dejaba el panel en rojo y falseaba el porcentaje)
+            # sin medida (pegatina perdida) la regla no cuenta como mala
             self.bad, self.bad_since = False, None
             return None
         if not self.bad and self.is_bad(value):
@@ -145,16 +120,23 @@ class Rule:
 
 
 def default_rules(cv_min=60.0, t_max=8.0, d_min=40.0, d_max=70.0, margin=3.0):
-    """Umbrales iniciales; se ajustan probando posturas buenas y malas."""
+    """
+    Umbrales de partida; con la tecla p se cambian por los de la postura de cada
+    persona.
+
+    Entrada: cv_min, t_max (umbrales de los ángulos), d_min, d_max (distancias en cm),
+        margin (histéresis en grados)
+    Salida: diccionario con las 4 reglas: neck, back, too_close y too_far
+    """
     return {
-        "cuello": Rule("cuello", "Posiciona tu cuello recto",
-                       lambda v: v < cv_min, lambda v: v > cv_min + margin),
-        "espalda": Rule("espalda", "Endereza la espalda",
-                        lambda v: v > t_max, lambda v: v < t_max - margin),
-        "cerca": Rule("cerca", "Aléjate de la pantalla",
-                      lambda v: v < d_min, lambda v: v > d_min + 2),
-        "lejos": Rule("lejos", "Acércate a la pantalla",
-                      lambda v: v > d_max, lambda v: v < d_max - 2),
+        "neck": Rule("neck", "Posiciona tu cuello recto",
+                     lambda v: v < cv_min, lambda v: v > cv_min + margin),
+        "back": Rule("back", "Endereza la espalda",
+                     lambda v: v > t_max, lambda v: v < t_max - margin),
+        "too_close": Rule("too_close", "Aléjate de la pantalla",
+                          lambda v: v < d_min, lambda v: v > d_min + 2),
+        "too_far": Rule("too_far", "Acércate a la pantalla",
+                        lambda v: v > d_max, lambda v: v < d_max - 2),
     }
 
 
@@ -163,24 +145,22 @@ class AlertManager:
         self.voice = voice
         self.rules = rules or default_rules()
         self.last_message, self.last_message_t = "", -1e9
-        # estadísticas de la sesión (ampliación: informe final)
+        # estadísticas de la sesión
         self.t_good = 0.0
         self.t_total = 0.0
-        self.history = []        # (t, theta_CV, theta_T, d)
+        self.history = [] # (t, theta_CV, theta_T, d)
         self._t_prev = None
 
     def update(self, theta_cv, theta_t, d, now=None):
         now = time.time() if now is None else now
-        values = {"cuello": theta_cv, "espalda": theta_t, "cerca": d, "lejos": d}
+        values = {"neck": theta_cv, "back": theta_t, "too_close": d, "too_far": d}
         for key, rule in self.rules.items():
             msg = rule.update(values[key], now)
             if msg:
                 self.last_message, self.last_message_t = msg, now
                 if self.voice:
                     self.voice.say(msg)
-        # tiempo con buena postura (solo cuando hay medidas)
-        # Se cuenta el tiempo en el que se puede medir al menos un ángulo; es buena postura si
-        # ninguno de los ángulos medidos está fuera de su umbral
+        # tiempo con buena postura (solo contamos cuando se puede medir algún ángulo)
         if self._t_prev is not None and (theta_cv is not None or theta_t is not None):
             dt = now - self._t_prev
             self.t_total += dt
@@ -190,11 +170,16 @@ class AlertManager:
         self.history.append((now, theta_cv, theta_t, d))
 
     def bad_posture(self):
-        return self.rules["cuello"].bad or self.rules["espalda"].bad
+        return self.rules["neck"].bad or self.rules["back"].bad
 
     def bad_distance(self):
-        return self.rules["cerca"].bad or self.rules["lejos"].bad
+        return self.rules["too_close"].bad or self.rules["too_far"].bad
 
     def good_ratio(self):
-        """eta = t_postura_correcta / t_total * 100 %"""
+        """
+        Porcentaje del tiempo con buena postura.
+
+        Entrada: nada
+        Salida: porcentaje de tiempo con buena postura, o None si aún no hay medidas
+        """
         return 100.0 * self.t_good / self.t_total if self.t_total > 0 else None

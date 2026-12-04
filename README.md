@@ -1,164 +1,138 @@
-# Monitor de postura y distancia
+# MorsePosture: monitor de postura y distancia
 
-> ⚠️ **README provisional.** El proyecto está en desarrollo; la estructura, los parámetros y los umbrales pueden cambiar.
+Proyecto final de **Visión por Ordenador I** (3.º de Ingeniería Matemática, Universidad Pontificia Comillas ICAI, curso 2026/27).
 
-Proyecto final de **Visión por Ordenador I** (3º Ingeniería Matemática, Comillas ICAI, curso 2026/27).
+**Autores:** Manuel O'Shanahan Delgado-Taramona y Lucía Raventós Gonzalvo (3.º IMAT B).
 
-**Autores:** Manuel O'Shanahan Delgado-Taramona y Lucía Raventós Gonzalvo.
-
----
-
-## Resumen
-
-Sistema de visión por ordenador **clásica** (sin deep learning) que vigila, con una webcam colocada de lado, la **postura** (cuello y espalda) y la **distancia a la pantalla** de una persona sentada frente al ordenador. Si la mala postura se mantiene, da avisos por voz para corregirla: *«endereza la espalda»*, *«posiciona tu cuello recto»*, *«aléjate»* o *«acércate»*.
-
-El acceso está protegido por un **código de cuatro dígitos en Morse** que el usuario enseña a la cámara con tarjetas impresas.
-
-### Motivación
-
-Pasar muchas horas con la cabeza adelantada, la espalda encorvada o demasiado cerca de la pantalla provoca dolor cervical y lumbar y fatiga visual. Como suele ocurrir sin darse cuenta, un aviso en el momento funciona mejor que una recomendación general. El sistema está pensado para estudiantes y trabajadores de oficina, y en especial para personas con dolor de espalda crónico, en rehabilitación o con baja visión.
+Sistema de visión por ordenador  que vigila, con una webcam colocada de lado, la **postura** (cuello y espalda) y la **distancia a la pantalla** de una persona sentada frente al ordenador, y le avisa por voz cuando debe corregirlas. El acceso está protegido por un **código de cuatro dígitos en Morse** que se enseña a la cámara con tarjetas impresas.
 
 ---
 
 ## Funcionamiento
 
-La calibración de la cámara se hace **offline**, una vez, antes de ejecutar el sistema. Después, el programa pasa por tres fases:
+![Diagrama de bloques](docs/diagrama_bloques.png)
 
-1. **🔒 Bloqueo.** El usuario enseña cuatro tarjetas Morse, una por dígito. Si la secuencia es correcta, el sistema se desbloquea; si no, anuncia «código erróneo» y olvida la secuencia.
-2. **🎯 Selección.** Con un rectángulo se marcan, una tras otra, las tres pegatinas de la persona (**E**, **C** y **H**) y el ordenador. Desde ese momento solo se siguen esas cuatro regiones.
-3. **👁️ Vigilancia.** El sistema sigue a la persona y al ordenador en tiempo real, mide los ángulos de cuello y espalda y la distancia a la pantalla, y avisa por voz cuando hace falta.
+La cámara se calibra una vez, offline. Después, el programa pasa por tres fases dentro de un único bucle de vídeo, y cada fotograma se corrige primero de distorsión con `remap`:
 
-En pantalla se muestran el vídeo, las *bounding boxes*, los puntos detectados, los ángulos, la distancia medida y los FPS.
+1. **Bloqueo.** El usuario enseña cuatro tarjetas Morse dentro del recuadro guía. Si el código es correcto, se pasa a la selección; si no, se anuncia «código erróneo» y se borra la secuencia.
+2. **Selección.** Con la persona de perfil se toma una foto y se marcan las tres pegatinas (E oreja, C base del cuello, H cadera), la región del ordenador y la pegatina de escala.
+3. **Vigilancia.** Se siguen las pegatinas en tiempo real, se calculan los ángulos de cuello (θ_CV) y tronco (θ_T) y la distancia ojo-pantalla, y se avisa por voz: «endereza la espalda», «posiciona tu cuello recto», «aléjate» o «acércate».
 
-<!-- TODO: añadir aquí el diagrama de bloques (assets/diagrama_bloques.png) -->
+Al salir se muestra un informe de la sesión con el porcentaje de tiempo con buena postura y la gráfica de los ángulos.
 
 ---
 
 ## Módulos
 
-### 1. Calibración (offline)
-Calibración con tablero de ajedrez (`cv2.findChessboardCorners`, `cv2.cornerSubPix`, `cv2.calibrateCamera`), siguiendo el modelo *pinhole* y la Práctica 2. Se obtienen la matriz intrínseca $K$, los coeficientes de distorsión $\mathbf{d} = (k_1, k_2, p_1, p_2, k_3)$ y el error RMS de reproyección. En ejecución, cada fotograma se corrige con `cv2.initUndistortRectifyMap` y `cv2.remap`.
+| Módulo | Archivo | Técnicas principales |
+|---|---|---|
+| Calibración (offline) | `src/CALIBRAR_lab2.ipynb` | `findChessboardCorners`, `cornerSubPix`, `calibrateCamera` (con k₃ = 0) |
+| Seguridad (código Morse) | `src/seguridad.py` | gris, gaussiano, `threshold`, apertura (`erode` + `dilate`), `connectedComponentsWithStats`, relación de aspecto |
+| Tracker | `src/tracker.py` | histograma de tono, `calcBackProject`, `meanShift`, filtro de Kalman por pegatina |
+| Medidas | `src/medidas.py` | ángulos θ_CV y θ_T, `Canny` + `HoughLinesP` para el borde de la pantalla, escala con `inRange` |
+| Avisos por voz | `src/avisos.py` | persistencia de 5 s, 15 s entre avisos, histéresis, voz de Windows (SAPI) en un hilo aparte |
+| Programa principal | `src/main.py` | bucle de vídeo, fases, salida de vídeo con FPS e informe final |
 
-| Parámetro | Valor |
+### Calibración
+
+17 fotografías de un tablero de ajedrez (10 × 7 esquinas interiores) a 1920 × 1080, en `data/calibracion/`. Los parámetros se guardan en `src/calibracion.npz` y se escalan a 1280 × 720 (×2/3) al arrancar el programa.
+
+| Parámetro | Valor (1920 × 1080) |
 |---|---|
-| $f_x,\ f_y$ | _pendiente_ |
-| $c_x,\ c_y$ | _pendiente_ |
-| $\mathbf{d}$ | _pendiente_ |
-| RMS | _pendiente_ |
-
-### 2. Sistema de seguridad: código Morse
-Cada dígito son 5 símbolos y va en una tarjeta blanca: un **punto** es un círculo negro y una **raya** es un rectángulo alargado.
-
-| Dígito | Morse | Dígito | Morse |
-|:-:|:-:|:-:|:-:|
-| 1 | `·−−−−` | 6 | `−····` |
-| 2 | `··−−−` | 7 | `−−···` |
-| 3 | `···−−` | 8 | `−−−··` |
-| 4 | `····−` | 9 | `−−−−·` |
-| 5 | `·····` | 0 | `−−−−−` |
-
-- **Detección:** escala de grises → suavizado gaussiano → umbral fijo → apertura morfológica → componentes conexas con área mínima → *bounding box* de cada símbolo.
-- **Clasificación:** por la relación de aspecto $r = w/h$ (punto si $r \approx 1$, raya si $r \gg 1$). Los símbolos se leen de izquierda a derecha según $c_x = x + w/2$.
-- **Decodificador:** una tarjeta solo se acepta si se lee igual durante varios fotogramas seguidos. Entre dos tarjetas la cámara tiene que quedar vacía un instante, para poder repetir dígitos (p. ej. `1123`). Se memorizan hasta 4 dígitos y se comparan con la contraseña. La secuencia se borra si el código es erróneo, con una tecla o tras un periodo largo sin actividad.
-
-### 3. Selección y tracker
-- Selección de las cuatro regiones con `cv2.selectROI`, con un texto en pantalla que indica qué seleccionar en cada paso.
-- Cada región se sigue con **meanShift** sobre la retroproyección del histograma de tono (canal H de HSV), como en el Lab 5.
-- Cada región tiene su propio **filtro de Kalman** con modelo de velocidad constante, con estado $\mathbf{x} = (x, y, v_x, v_y)^\top$. El filtro suaviza la posición y la predice durante oclusiones breves.
-- Solo se aceptan detecciones dentro de una zona de búsqueda alrededor de la predicción, para no confundirse con el fondo ni con otras personas.
-
-### 4. Análisis de la postura
-Se usan tres pegatinas de colores muy saturados, de unos 3–4 cm: **E** en la oreja, **C** en la base del cuello (vértebra C7) y **H** en la cadera.
-
-$$\theta_{CV} = \arctan\left(\frac{|y_E - y_C|}{|x_E - x_C|}\right), \qquad \theta_T = \arctan\left(\frac{|x_C - x_H|}{|y_C - y_H|}\right)$$
-
-Un ángulo craneovertebral $\theta_{CV}$ por debajo de unos 50° indica cabeza adelantada. Una inclinación del tronco $\theta_T$ alta indica espalda encorvada. Los umbrales exactos se ajustarán experimentalmente.
-
-### 5. Distancia al ordenador
-El borde de la pantalla se localiza con **Canny + transformada de Hough** dentro de la región del ordenador. Para pasar de píxeles a centímetros se usa como escala una pegatina de tamaño conocido pegada en el ordenador:
-
-$$d_{px} = |x_{ojo} - x_{pantalla}|, \qquad s = \frac{W_{ref}}{w_{ref}}, \qquad d = s \cdot d_{px}$$
-
-### 6. Avisos por voz
-Síntesis de voz sin conexión con [`pyttsx3`](https://pypi.org/project/pyttsx3/). Solo se avisa si el problema dura más de un tiempo mínimo; además hay un intervalo mínimo entre avisos e histéresis en los umbrales:
-
-$$\text{aviso} \iff \left(\theta_{CV} < \theta_{CV}^{min} \ \lor\ \theta_T > \theta_T^{max} \ \lor\ d \notin [d_{min}, d_{max}]\right) \text{ durante } t > T_{persist}$$
-
----
-
-## Ampliaciones previstas
-
-- [ ] Avisos con instrucciones concretas de corrección, no solo una alarma.
-- [ ] Filtro de Kalman para suavizar el seguimiento y tolerar oclusiones breves.
-- [ ] Informe de la sesión: porcentaje de tiempo con buena postura y gráfica de los ángulos.
-- [ ] Recordatorio de pausas tras un tiempo prolongado sentado (p. ej. 45 min).
-- [ ] Bloqueo rápido con una tecla para volver a pedir el código.
-- [ ] Ahorro energético: la cámara se enciende solo una fracción del tiempo (*duty cycle* ≈ 10 %).
-
----
-
-## Materiales
-
-| Elemento | Uso |
-|---|---|
-| Webcam | Entrada de vídeo, colocada de lado respecto al usuario |
-| Tablero de ajedrez impreso | Calibración offline |
-| Tarjetas Morse impresas (10) | Código de acceso |
-| Pegatinas de colores | Oreja, cuello y cadera, y referencia de escala en el ordenador |
-| Altavoz del ordenador | Avisos por voz |
-| Persona auxiliar | Selecciona las pegatinas y el ordenador mientras el usuario está sentado |
+| f_x, f_y | 1346,43 · 1350,06 px |
+| c_x, c_y | 953,32 · 512,84 px |
+| d = (k₁, k₂, p₁, p₂, k₃) | (0,174, −0,396, −0,002, −0,005, 0) |
+| Error RMS de reproyección | 0,44 px |
 
 ---
 
 ## Instalación
 
+Requiere Python 3 en Windows (la voz usa la síntesis de Windows) y una webcam.
+
 ```bash
 git clone https://github.com/manueloshanahan/computer_vision_final_project.git
 cd computer_vision_final_project
-pip install opencv-python numpy pyttsx3
+pip install -r requirements.txt
 ```
 
-<!-- TODO: añadir requirements.txt / environment.yml con las versiones exactas -->
+## Materiales
+
+- **Tarjetas Morse:** `materiales/tarjetas_morse_6.pdf`. Son 6 tarjetas A4 apaisadas; al girar una 180° se lee otro dígito (1 ↔ 9, 2 ↔ 8, 3 ↔ 7, 4 ↔ 6; el 5 y el 0 son simétricos). Imprimir a tamaño real en papel mate.
+- **Pegatinas:** `materiales/estrellas_3.pdf` (verde para E, cian para C y azul para H).
+- **Pegatina de escala:** un post-it de color pegado en el portátil. Su ancho real se indica en `W_REF_CM` (`src/medidas.py`, 7,5 cm por defecto).
+
+---
 
 ## Uso
 
-Para comprobar que la cámara funciona:
+Ejecutar siempre desde la carpeta `src`:
 
 ```bash
-python src/test.py
+cd src
+python main.py
 ```
 
-> Si la webcam integrada no es la de índice 1, cambia `camera_index` en `src/test.py` (normalmente `0`).
+1. **Bloqueo:** enseñar las 4 tarjetas, una a una, dentro del recuadro blanco, retirando cada tarjeta antes de enseñar la siguiente. La contraseña de ejemplo es **1905** (`SECRET` en `src/seguridad.py`).
+2. **Foto:** colocarse de perfil y pulsar **ESPACIO**.
+3. **Selección:** marcar con el ratón E, C, H, el ordenador y la pegatina de escala, pulsando **ENTER** tras cada una.
+4. **Borde de la pantalla:** **n** pasa a la siguiente línea candidata y **ENTER** la acepta.
+5. **Vigilancia:** sentarse recto y pulsar **p** para guardar la postura de referencia.
 
-<!-- TODO: instrucciones para calibrar (script offline) y ejecutar el sistema completo -->
+| Tecla | Fase | Acción |
+|---|---|---|
+| `b` | Bloqueo | Borrar los dígitos introducidos |
+| `s` | Bloqueo | Guardar las imágenes de cada paso en `pasos_seguridad/` |
+| `p` | Vigilancia | Guardar la postura actual como correcta |
+| `m` | Vigilancia | Calibrar la distancia sentándose a 60 cm (medidos con metro) |
+| `r` | Vigilancia | Repetir la selección de pegatinas |
+| `l` (ele) | Vigilancia | Bloquear de nuevo y pedir el código |
+| `q` / `Esc` | Bloqueo, foto y vigilancia | Salir (desde la vigilancia, muestra además el informe de la sesión) |
+
+Si la cámara no se abre, cambiar `CAMERA_INDEX` en `src/tracker.py` y `src/seguridad.py` (0 suele ser la webcam integrada). Para probar solo la cámara: `python test.py`.
+
+---
 
 ## Estructura del repositorio
 
 ```text
 .
-├── Lab_Project.pdf   # Enunciado
+├── data/calibracion/        # Fotos del tablero para la calibración
+├── docs/                    # Diagrama de bloques
+├── materiales/              # Tarjetas Morse y pegatinas para imprimir
 ├── src/
-│   └── test.py       # Prueba de la cámara
-├── assets/           # Imágenes del README
-├── template/         # Plantilla LaTeX para el informe
-└── README.md
+│   ├── CALIBRAR_lab2.ipynb  # Calibración offline (genera calibracion.npz)
+│   ├── calibracion.npz      # K, d y RMS
+│   ├── main.py              # Programa principal
+│   ├── seguridad.py         # Detector Morse y decodificador
+│   ├── tracker.py           # meanShift + Kalman por pegatina
+│   ├── medidas.py           # Ángulos, borde de la pantalla y escala
+│   ├── avisos.py            # Reglas de aviso y voz
+│   └── test.py              # Prueba de la cámara
+|
+└── requirements.txt
 ```
 
-<!-- TODO: actualizar cuando estén los módulos (calibración, morse, tracker, postura, distancia, voz) -->
-
 ---
 
-## Riesgos considerados
+## Resultados
 
-| Riesgo | Plan |
+| Prueba | Resultado |
 |---|---|
-| Fondo con otras personas u objetos | Selección manual de regiones y búsqueda solo alrededor de la predicción de Kalman |
-| Cambios de iluminación | El histograma de tono se aprende de la propia selección; si la luz cambia mucho, se vuelven a seleccionar las pegatinas |
-| Pegatinas tapadas por ropa o pelo | Colocarlas en zonas visibles |
-| Lecturas erróneas de las tarjetas | Exigir la misma lectura en varios fotogramas seguidos |
+| FPS medios en bloqueo | 29,7 |
+| FPS medios en vigilancia | 30,9 |
+| Lecturas correctas de tarjetas | 100 % |
+| Error de la distancia frente al metro | 5 % |
+
+En una sesión de prueba de 2,3 minutos, alternando posturas correctas e incorrectas, el sistema registró un 37 % del tiempo con buena postura y detectó claramente un encorvamiento deliberado (θ_CV bajó de ~88° a ~35° y θ_T subió de ~6° a ~30°).
+
+## Futuros desarrollos
+
+- Encender la cámara solo una fracción del tiempo para ahorrar energía.
+- Umbral adaptativo en el detector Morse para no depender de la iluminación.
+- Escala a partir de la calibración y la distancia cámara-persona, sin pegatina.
+- Medir también la altura y la inclinación de la pantalla con las líneas de Hough.
 
 ---
 
-## Demo
-
-_Próximamente: enlace al vídeo de demostración (con los FPS incrustados en los fotogramas)._
+Para el desarrollo se ha utilizado Claude (Anthropic) como asistente de apoyo, tal y como se detalla en el informe.
